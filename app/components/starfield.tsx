@@ -19,6 +19,8 @@ type Bloom = {
   pulseSpeed: number;
   alpha: number;
   approachSpeed: number;
+  /** Horizontal travel: -1 = right→left, +1 = left→right */
+  laneSign: number;
   driftNx: number;
   driftNy: number;
 };
@@ -50,7 +52,11 @@ export const STARFIELD_CONFIG = {
   approachVariance: 0.0012,
   parallaxStrength: 16,
   pulseAmount: 0.11,
-  lateralDrift: 0.00018,
+  /** Strong cross-screen drift so L→R / R→L reads clearly while approaching */
+  lateralDriftMin: 0.00055,
+  lateralDriftMax: 0.00135,
+  /** Mild arc so some blooms sweep “around” toward the other side */
+  arcDrift: 0.00028,
 };
 
 const TWO_PI = Math.PI * 2;
@@ -70,7 +76,13 @@ function biasedNy(): number {
 }
 
 function randomizeBloom(bloom: Bloom, z: number) {
-  bloom.nx = Math.random();
+  // Half the field goes left→right, half right→left; spawn from the far side of travel.
+  const laneSign = Math.random() < 0.5 ? 1 : -1;
+  bloom.laneSign = laneSign;
+  bloom.nx =
+    laneSign > 0
+      ? -0.02 + Math.random() * 0.38 // enter from left, travel right
+      : 0.62 + Math.random() * 0.4; // enter from right, travel left
   bloom.ny = biasedNy();
   bloom.z = z;
   bloom.baseSize = 0.75 + Math.random() * 0.55;
@@ -83,8 +95,13 @@ function randomizeBloom(bloom: Bloom, z: number) {
   bloom.alpha = 0.35 + Math.random() * 0.35;
   bloom.approachSpeed =
     STARFIELD_CONFIG.approachSpeed + Math.random() * STARFIELD_CONFIG.approachVariance;
-  bloom.driftNx = (Math.random() - 0.5) * STARFIELD_CONFIG.lateralDrift;
-  bloom.driftNy = (Math.random() - 0.5) * STARFIELD_CONFIG.lateralDrift * 0.45;
+  const speed =
+    STARFIELD_CONFIG.lateralDriftMin +
+    Math.random() * (STARFIELD_CONFIG.lateralDriftMax - STARFIELD_CONFIG.lateralDriftMin);
+  bloom.driftNx = laneSign * speed;
+  // Slight vertical arc toward center then past — “around to the other side”
+  const towardMid = bloom.ny < 0.62 ? 1 : -1;
+  bloom.driftNy = towardMid * STARFIELD_CONFIG.arcDrift * (0.35 + Math.random());
 }
 
 function createBlooms(count: number): Bloom[] {
@@ -215,11 +232,26 @@ export default function Starfield() {
       for (let index = 0; index < blooms.length; index += 1) {
         const bloom = blooms[index];
         bloom.z -= bloom.approachSpeed * delta;
-        bloom.nx += bloom.driftNx * delta;
+        // Lateral sweep speeds up a bit as blooms near the viewer
+        const nearBoost =
+          1 +
+          0.85 *
+            clamp(
+              1 - (bloom.z - STARFIELD_CONFIG.nearClip) / zRange,
+              0,
+              1,
+            );
+        bloom.nx += bloom.driftNx * nearBoost * delta;
         bloom.ny += bloom.driftNy * delta;
         bloom.rotation += bloom.spin * delta;
 
-        if (bloom.nx < -0.05 || bloom.nx > 1.05 || bloom.ny < 0.15 || bloom.ny > 1.08) {
+        // Finished crossing to the opposite side — recycle
+        if (
+          (bloom.laneSign > 0 && bloom.nx > 1.08) ||
+          (bloom.laneSign < 0 && bloom.nx < -0.08) ||
+          bloom.ny < 0.15 ||
+          bloom.ny > 1.08
+        ) {
           randomizeBloom(bloom, STARFIELD_CONFIG.maxZ);
           continue;
         }
