@@ -4,11 +4,13 @@ import {useEffect, useRef} from 'react';
 import styles from './starfield.module.css';
 
 type Bloom = {
-  x: number;
-  y: number;
-  /** 0 near (large/bright) → 1 far (small/dim, recessed) */
-  depth: number;
-  size: number;
+  /** Normalized lateral anchor 0–1 */
+  nx: number;
+  /** Normalized vertical anchor 0–1 (biased lower) */
+  ny: number;
+  /** Depth: far = maxZ → approaches → recycle at nearClip */
+  z: number;
+  baseSize: number;
   hueIndex: number;
   petals: number;
   rotation: number;
@@ -16,30 +18,39 @@ type Bloom = {
   pulseOffset: number;
   pulseSpeed: number;
   alpha: number;
-  driftX: number;
-  driftY: number;
+  approachSpeed: number;
+  driftNx: number;
+  driftNy: number;
 };
 
 type Pointer = {x: number; y: number};
 
-/** Soft Fernhollow-style palette: cyan, magenta, orange, pale green */
 const BLOOM_COLORS: ReadonlyArray<Readonly<{r: number; g: number; b: number}>> = [
-  {r: 72, g: 220, b: 255}, // cyan
-  {r: 255, g: 72, b: 196}, // magenta
-  {r: 255, g: 148, b: 64}, // orange
-  {r: 164, g: 236, b: 148}, // pale green
-  {r: 120, g: 190, b: 255}, // soft sky cyan
-  {r: 255, g: 110, b: 160}, // rose magenta
+  {r: 72, g: 220, b: 255},
+  {r: 255, g: 72, b: 196},
+  {r: 255, g: 148, b: 64},
+  {r: 164, g: 236, b: 148},
+  {r: 120, g: 190, b: 255},
+  {r: 255, g: 110, b: 160},
 ];
 
 export const STARFIELD_CONFIG = {
-  density: 0.00042,
-  minBlooms: 220,
-  maxBlooms: 520,
-  lowerFieldBias: 2.35,
-  parallaxStrength: 28,
-  pulseAmount: 0.18,
-  baseDrift: 0.012,
+  density: 0.00028,
+  minBlooms: 140,
+  maxBlooms: 280,
+  maxZ: 1,
+  nearClip: 0.28,
+  /** How strongly positions radiate outward as blooms approach */
+  expandPower: 1,
+  sizeAtFar: 7,
+  sizeAtNear: 78,
+  maxSizeFraction: 0.22,
+  lowerFieldBias: 2.5,
+  approachSpeed: 0.0017,
+  approachVariance: 0.0012,
+  parallaxStrength: 16,
+  pulseAmount: 0.11,
+  lateralDrift: 0.00018,
 };
 
 const TWO_PI = Math.PI * 2;
@@ -53,34 +64,37 @@ function pickBloomCount(width: number, height: number): number {
   return clamp(count, STARFIELD_CONFIG.minBlooms, STARFIELD_CONFIG.maxBlooms);
 }
 
-/** Bias blooms into the lower half with recession into the upper field. */
-function biasedY(height: number): number {
+function biasedNy(): number {
   const t = Math.pow(Math.random(), 1 / STARFIELD_CONFIG.lowerFieldBias);
-  // Cluster denser from mid → bottom; allow a sparse recessed fringe above mid.
-  const lowerStart = height * 0.28;
-  return lowerStart + t * (height - lowerStart) * 0.98;
+  return 0.34 + t * 0.62;
 }
 
-function createBlooms(width: number, height: number, count: number): Bloom[] {
+function randomizeBloom(bloom: Bloom, z: number) {
+  bloom.nx = Math.random();
+  bloom.ny = biasedNy();
+  bloom.z = z;
+  bloom.baseSize = 0.75 + Math.random() * 0.55;
+  bloom.hueIndex = Math.floor(Math.random() * BLOOM_COLORS.length);
+  bloom.petals = 5 + Math.floor(Math.random() * 3);
+  bloom.rotation = Math.random() * TWO_PI;
+  bloom.spin = (Math.random() - 0.5) * 0.0015;
+  bloom.pulseOffset = Math.random() * TWO_PI;
+  bloom.pulseSpeed = 0.45 + Math.random() * 0.9;
+  bloom.alpha = 0.35 + Math.random() * 0.35;
+  bloom.approachSpeed =
+    STARFIELD_CONFIG.approachSpeed + Math.random() * STARFIELD_CONFIG.approachVariance;
+  bloom.driftNx = (Math.random() - 0.5) * STARFIELD_CONFIG.lateralDrift;
+  bloom.driftNy = (Math.random() - 0.5) * STARFIELD_CONFIG.lateralDrift * 0.45;
+}
+
+function createBlooms(count: number): Bloom[] {
   return Array.from({length: count}, () => {
-    const depth = Math.pow(Math.random(), 0.65);
-    const nearness = 1 - depth;
-    const baseSize = 6 + nearness * 34 + Math.random() * 10;
-    return {
-      x: Math.random() * width,
-      y: biasedY(height),
-      depth,
-      size: baseSize,
-      hueIndex: Math.floor(Math.random() * BLOOM_COLORS.length),
-      petals: 5 + Math.floor(Math.random() * 3),
-      rotation: Math.random() * TWO_PI,
-      spin: (Math.random() - 0.5) * 0.0009,
-      pulseOffset: Math.random() * TWO_PI,
-      pulseSpeed: 0.45 + Math.random() * 0.9,
-      alpha: 0.22 + nearness * 0.55 + Math.random() * 0.12,
-      driftX: (Math.random() - 0.5) * STARFIELD_CONFIG.baseDrift * (0.4 + nearness),
-      driftY: -(0.004 + Math.random() * 0.014) * (0.35 + nearness * 0.9),
-    };
+    const bloom = {} as Bloom;
+    randomizeBloom(
+      bloom,
+      STARFIELD_CONFIG.nearClip + Math.random() * (STARFIELD_CONFIG.maxZ - STARFIELD_CONFIG.nearClip),
+    );
+    return bloom;
   });
 }
 
@@ -89,11 +103,10 @@ function drawBloom(
   bloom: Bloom,
   cx: number,
   cy: number,
-  scale: number,
+  size: number,
   alpha: number,
 ) {
   const color = BLOOM_COLORS[bloom.hueIndex];
-  const size = bloom.size * scale;
   const petalLength = size * 0.72;
   const petalWidth = size * 0.42;
 
@@ -101,24 +114,22 @@ function drawBloom(
   ctx.translate(cx, cy);
   ctx.rotate(bloom.rotation);
 
-  // Soft outer bokeh halo
-  const halo = ctx.createRadialGradient(0, 0, 0, 0, 0, size * 1.55);
-  halo.addColorStop(0, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.35})`);
-  halo.addColorStop(0.45, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.12})`);
+  const halo = ctx.createRadialGradient(0, 0, 0, 0, 0, size * 1.4);
+  halo.addColorStop(0, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.28})`);
+  halo.addColorStop(0.5, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.08})`);
   halo.addColorStop(1, `rgba(${color.r}, ${color.g}, ${color.b}, 0)`);
   ctx.fillStyle = halo;
   ctx.beginPath();
-  ctx.arc(0, 0, size * 1.55, 0, TWO_PI);
+  ctx.arc(0, 0, size * 1.4, 0, TWO_PI);
   ctx.fill();
 
-  // Petals — soft elliptical glow lobes
   for (let i = 0; i < bloom.petals; i += 1) {
     const angle = (i / bloom.petals) * TWO_PI;
     ctx.save();
     ctx.rotate(angle);
     const petal = ctx.createRadialGradient(0, -petalLength * 0.35, 0, 0, -petalLength * 0.2, petalLength);
-    petal.addColorStop(0, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.95})`);
-    petal.addColorStop(0.4, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.45})`);
+    petal.addColorStop(0, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.88})`);
+    petal.addColorStop(0.45, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.38})`);
     petal.addColorStop(1, `rgba(${color.r}, ${color.g}, ${color.b}, 0)`);
     ctx.fillStyle = petal;
     ctx.beginPath();
@@ -127,14 +138,13 @@ function drawBloom(
     ctx.restore();
   }
 
-  // Bright core
-  const core = ctx.createRadialGradient(0, 0, 0, 0, 0, size * 0.38);
-  core.addColorStop(0, `rgba(255, 255, 255, ${alpha * 0.85})`);
-  core.addColorStop(0.35, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.7})`);
+  const core = ctx.createRadialGradient(0, 0, 0, 0, 0, size * 0.34);
+  core.addColorStop(0, `rgba(255, 255, 255, ${alpha * 0.72})`);
+  core.addColorStop(0.4, `rgba(${color.r}, ${color.g}, ${color.b}, ${alpha * 0.55})`);
   core.addColorStop(1, `rgba(${color.r}, ${color.g}, ${color.b}, 0)`);
   ctx.fillStyle = core;
   ctx.beginPath();
-  ctx.arc(0, 0, size * 0.38, 0, TWO_PI);
+  ctx.arc(0, 0, size * 0.34, 0, TWO_PI);
   ctx.fill();
 
   ctx.restore();
@@ -172,9 +182,7 @@ export default function Starfield() {
       canvas.style.width = `${width}px`;
       canvas.style.height = `${height}px`;
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      blooms = createBlooms(width, height, pickBloomCount(width, height));
-      // Draw far blooms first so near blooms sit on top
-      blooms.sort((a, b) => b.depth - a.depth);
+      blooms = createBlooms(pickBloomCount(width, height));
     };
 
     const onPointerMove = (event: PointerEvent) => {
@@ -195,50 +203,85 @@ export default function Starfield() {
       pointerCurrent.x += (pointerTarget.x - pointerCurrent.x) * 0.045;
       pointerCurrent.y += (pointerTarget.y - pointerCurrent.y) * 0.045;
 
-      // Deep black canvas — not navy/purple
       context.globalCompositeOperation = 'source-over';
       context.fillStyle = '#000000';
       context.fillRect(0, 0, width, height);
 
-      // Subtle vertical falloff so the upper void stays empty-black
-      const sky = context.createLinearGradient(0, 0, 0, height);
-      sky.addColorStop(0, 'rgba(0, 0, 0, 1)');
-      sky.addColorStop(0.35, 'rgba(0, 0, 0, 1)');
-      sky.addColorStop(1, 'rgba(8, 10, 14, 1)');
-      context.fillStyle = sky;
-      context.fillRect(0, 0, width, height);
-
-      context.globalCompositeOperation = 'lighter';
+      const maxSize = Math.min(width, height) * STARFIELD_CONFIG.maxSizeFraction;
+      const vanishX = 0.5;
+      const vanishY = 0.48;
+      const zRange = STARFIELD_CONFIG.maxZ - STARFIELD_CONFIG.nearClip;
 
       for (let index = 0; index < blooms.length; index += 1) {
         const bloom = blooms[index];
-        const nearness = 1 - bloom.depth;
-
-        bloom.x += bloom.driftX * delta;
-        bloom.y += bloom.driftY * delta;
+        bloom.z -= bloom.approachSpeed * delta;
+        bloom.nx += bloom.driftNx * delta;
+        bloom.ny += bloom.driftNy * delta;
         bloom.rotation += bloom.spin * delta;
 
-        if (bloom.y < -bloom.size * 2) {
-          bloom.y = height + bloom.size;
-          bloom.x = Math.random() * width;
+        if (bloom.nx < -0.05 || bloom.nx > 1.05 || bloom.ny < 0.15 || bloom.ny > 1.08) {
+          randomizeBloom(bloom, STARFIELD_CONFIG.maxZ);
+          continue;
         }
-        if (bloom.x < -bloom.size * 2) {
-          bloom.x = width + bloom.size;
-        } else if (bloom.x > width + bloom.size * 2) {
-          bloom.x = -bloom.size;
+
+        if (bloom.z <= STARFIELD_CONFIG.nearClip) {
+          randomizeBloom(bloom, STARFIELD_CONFIG.maxZ);
         }
+      }
+
+      blooms.sort((a, b) => b.z - a.z);
+
+      for (let index = 0; index < blooms.length; index += 1) {
+        const bloom = blooms[index];
+        const nearness = clamp(1 - (bloom.z - STARFIELD_CONFIG.nearClip) / zRange, 0, 1);
+        // expand: 1 at far → grows as z shrinks so blooms rush toward / past the viewer
+        const expand = Math.pow(STARFIELD_CONFIG.maxZ / bloom.z, STARFIELD_CONFIG.expandPower);
+
+        const pxNorm = vanishX + (bloom.nx - vanishX) * expand;
+        const pyNorm = vanishY + (bloom.ny - vanishY) * expand;
+        const parallax = STARFIELD_CONFIG.parallaxStrength * nearness;
+        const px = pxNorm * width + pointerCurrent.x * parallax;
+        const py = pyNorm * height + pointerCurrent.y * parallax * 0.65;
 
         const pulse =
           1 -
           STARFIELD_CONFIG.pulseAmount +
           Math.sin(time * 0.018 * bloom.pulseSpeed + bloom.pulseOffset) * STARFIELD_CONFIG.pulseAmount;
-        const parallax = STARFIELD_CONFIG.parallaxStrength * nearness;
-        const px = bloom.x + pointerCurrent.x * parallax;
-        const py = bloom.y + pointerCurrent.y * parallax * 0.7;
-        const scale = (0.35 + nearness * 0.9) * pulse;
-        const alpha = clamp(bloom.alpha * (0.55 + nearness * 0.55) * pulse, 0.06, 0.95);
 
-        drawBloom(context, bloom, px, py, scale, alpha);
+        const sizeTarget =
+          (STARFIELD_CONFIG.sizeAtFar +
+            (STARFIELD_CONFIG.sizeAtNear - STARFIELD_CONFIG.sizeAtFar) * nearness) *
+          bloom.baseSize *
+          pulse;
+        const size = Math.min(sizeTarget, maxSize);
+
+        if (sizeTarget > maxSize * 1.05) {
+          randomizeBloom(bloom, STARFIELD_CONFIG.maxZ);
+          continue;
+        }
+
+        const farFade = nearness < 0.06 ? nearness / 0.06 : 1;
+        const nearFade = nearness > 0.82 ? (1 - nearness) / 0.18 : 1;
+        const alpha = clamp(
+          bloom.alpha * farFade * nearFade * (0.4 + nearness * 0.5) * pulse,
+          0.04,
+          0.78,
+        );
+
+        if (size < 1.5 || alpha < 0.04) {
+          continue;
+        }
+
+        if (px < -size * 2 || px > width + size * 2 || py < -size * 2 || py > height + size * 2) {
+          if (nearness > 0.65) {
+            randomizeBloom(bloom, STARFIELD_CONFIG.maxZ);
+          }
+          continue;
+        }
+
+        // Soft glow bloom without additive white-out; lighten only the tiny halo
+        context.globalCompositeOperation = 'source-over';
+        drawBloom(context, bloom, px, py, size, alpha);
       }
 
       context.globalCompositeOperation = 'source-over';
